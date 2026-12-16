@@ -1,4 +1,11 @@
 #!/usr/bin/with-contenv bash
 set -euo pipefail
 
+# The pinned image's nested Labwc desktop owns :0 / wayland-0. The s6
+# environment points at the outer capture display; launches must join the
+# same application desktop as upstream autostart.
+export DISPLAY=:0
+export WAYLAND_DISPLAY=wayland-0
+export XDG_RUNTIME_DIR=/config/.XDG
+
 exec s6-setuidgid abc python3 /opt/romm/bin/steam-broker.py

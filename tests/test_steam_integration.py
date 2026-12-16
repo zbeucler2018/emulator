@@ -69,6 +69,22 @@ class LibraryDiscoveryTests(unittest.TestCase):
             self.assertEqual(value["appid"], 892970)
             self.assertEqual(written[0].name, "Valheim (steam-892970).steam")
 
+    def test_client_catalog_needs_no_library_and_survives_prune(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            catalog = root / "catalog"
+            self.assertEqual(library.main(["--source", str(root / "missing"), "session", "--destination", str(catalog)]), 0)
+            entry = catalog / "Steam Session.steam"
+            self.assertEqual(json.loads(entry.read_text())["type"], "romm-steam-client")
+            original = entry.read_bytes()
+            library.write_client_descriptor(catalog)
+            library.write_catalog([], catalog, prune=True)
+            self.assertEqual(entry.read_bytes(), original)
+            entry.write_text('user-owned')
+            with self.assertRaises(library.SteamLibraryError):
+                library.write_client_descriptor(catalog)
+            self.assertEqual(entry.read_text(), 'user-owned')
+
     def test_stage_copies_manifest_and_links_read_only_source(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "host"
@@ -229,166 +245,12 @@ class BrokerTests(unittest.TestCase):
             completed = mock.Mock(returncode=0, stderr="")
             with (
                 mock.patch.object(broker.subprocess, "run", return_value=completed) as run,
-                mock.patch.object(instance, "_start_ubisoft_window_nudge") as nudge,
             ):
                 result = instance.launch(str(descriptor))
             self.assertEqual(result, {"status": "launching", "appid": 892970})
             self.assertEqual(run.call_args.args[0], ["/usr/bin/steam", "-applaunch", "892970"])
-            nudge.assert_called_once_with()
             with self.assertRaisesRegex(broker.BrokerError, "already active"):
                 instance.launch(str(descriptor))
-
-    def test_ubisoft_window_nudge_resizes_and_remaps_exact_window(self) -> None:
-        found = mock.Mock(stdout="123\n")
-        geometry = mock.Mock(stdout="WIDTH=714\nHEIGHT=454\n")
-        display = mock.Mock(stdout="1920 1080\n")
-        completed = mock.Mock(stdout="")
-        with mock.patch.object(
-            broker.subprocess,
-            "run",
-            side_effect=[
-                found,
-                geometry,
-                display,
-                completed,
-                completed,
-                completed,
-                completed,
-                completed,
-            ],
-        ) as run:
-            broker.SteamBroker._nudge_ubisoft_window(
-                timeout=1,
-                initial_settle=0,
-                resize_settle=0,
-                remap_settle=0,
-                focus_guard=0,
-            )
-
-        self.assertEqual(
-            run.call_args_list[0].args[0],
-            [
-                "/usr/bin/xdotool",
-                "search",
-                "--onlyvisible",
-                "--name",
-                "^Ubisoft Connect$",
-            ],
-        )
-        self.assertEqual(
-            run.call_args_list[2].args[0],
-            ["/usr/bin/xdotool", "getdisplaygeometry"],
-        )
-        self.assertEqual(
-            run.call_args_list[3].args[0],
-            ["/usr/bin/xdotool", "windowsize", "123", "714", "454"],
-        )
-        self.assertEqual(
-            run.call_args_list[4].args[0],
-            ["/usr/bin/xdotool", "windowsize", "123", "716", "456"],
-        )
-        self.assertEqual(
-            run.call_args_list[5].args[0],
-            ["/usr/bin/xdotool", "windowunmap", "123"],
-        )
-        self.assertEqual(
-            run.call_args_list[6].args[0],
-            ["/usr/bin/xdotool", "windowmap", "--sync", "123"],
-        )
-        self.assertEqual(
-            run.call_args_list[7].args[0],
-            ["/usr/bin/xdotool", "windowfocus", "--sync", "123"],
-        )
-
-    def test_ubisoft_window_nudge_pulses_down_at_display_bounds(self) -> None:
-        found = mock.Mock(stdout="123\n")
-        geometry = mock.Mock(stdout="WIDTH=1920\nHEIGHT=1080\n")
-        display = mock.Mock(stdout="1920 1080\n")
-        completed = mock.Mock(stdout="")
-        with mock.patch.object(
-            broker.subprocess,
-            "run",
-            side_effect=[
-                found,
-                geometry,
-                display,
-                completed,
-                completed,
-                completed,
-                completed,
-                completed,
-            ],
-        ) as run:
-            broker.SteamBroker._nudge_ubisoft_window(
-                timeout=1,
-                initial_settle=0,
-                resize_settle=0,
-                remap_settle=0,
-                focus_guard=0,
-            )
-
-        self.assertEqual(
-            run.call_args_list[3].args[0],
-            ["/usr/bin/xdotool", "windowsize", "123", "1918", "1078"],
-        )
-        self.assertEqual(
-            run.call_args_list[4].args[0],
-            ["/usr/bin/xdotool", "windowsize", "123", "1920", "1080"],
-        )
-
-    def test_ubisoft_window_nudge_retries_during_display_reconfiguration(self) -> None:
-        found = mock.Mock(stdout="123\n")
-        geometry = mock.Mock(stdout="WIDTH=1918\nHEIGHT=1078\n")
-        display = mock.Mock(stdout="1920 1080\n")
-        completed = mock.Mock(stdout="")
-        with (
-            mock.patch.object(
-                broker.subprocess,
-                "run",
-                side_effect=[
-                    broker.subprocess.TimeoutExpired("xdotool", 2),
-                    found,
-                    geometry,
-                    display,
-                    completed,
-                    completed,
-                    completed,
-                    completed,
-                    completed,
-                ],
-            ) as run,
-            mock.patch.object(broker.time, "sleep"),
-        ):
-            broker.SteamBroker._nudge_ubisoft_window(
-                timeout=1,
-                initial_settle=0,
-                resize_settle=0,
-                remap_settle=0,
-                focus_guard=0,
-            )
-
-        self.assertEqual(run.call_count, 9)
-
-    def test_ubisoft_focus_guard_repairs_active_window_focus(self) -> None:
-        active = mock.Mock(stdout="100\n")
-        title = mock.Mock(stdout="Ubisoft Connect\n")
-        focused = mock.Mock(stdout="200\n")
-        completed = mock.Mock(stdout="")
-        with (
-            mock.patch.object(
-                broker.subprocess,
-                "run",
-                side_effect=[active, title, focused, completed],
-            ) as run,
-            mock.patch.object(broker.time, "monotonic", side_effect=[0, 0, 2]),
-            mock.patch.object(broker.time, "sleep"),
-        ):
-            broker.SteamBroker._guard_ubisoft_keyboard_focus(timeout=1, poll=0)
-
-        self.assertEqual(
-            run.call_args_list[-1].args[0],
-            ["/usr/bin/xdotool", "windowfocus", "--sync", "100"],
-        )
 
     def test_rejected_launch_does_not_create_a_session(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -599,110 +461,140 @@ class BrokerTests(unittest.TestCase):
             self.assertTrue(json.loads(state.read_text())["seen_running"])
 
 
+class ClientSessionTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.descriptor = self.root / "Steam Session.steam"
+        self.descriptor.write_text('{"type":"romm-steam-client","version":1}')
+        self.instance = broker.SteamBroker(
+            secret="secret", catalog_root=self.root, state_path=self.root / "state.json",
+            dedicated_client=True,
+        )
+        self.container = mock.patch.object(self.instance, "_require_dedicated_client")
+        self.container.start()
+        self.addCleanup(self.container.stop)
+
+    def test_shared_client_mode_refuses_whole_client_session(self):
+        self.container.stop()
+        self.instance.dedicated_client = False
+        with mock.patch.object(broker.subprocess, "run") as run:
+            with self.assertRaisesRegex(broker.BrokerError, "dedicated"):
+                self.instance.launch(str(self.descriptor))
+            run.assert_not_called()
+
+    def test_start_stop_restart_without_login_or_appid(self):
+        with mock.patch.object(self.instance, "_client_pids", return_value=[123]):
+            self.assertEqual(self.instance.launch(str(self.descriptor))["type"], "client")
+            self.assertEqual(self.instance.status()["status"], "running")
+        with (
+            mock.patch.object(self.instance, "_client_pids", side_effect=[[123], [123], [], []]),
+            mock.patch.object(broker.subprocess, "run", return_value=mock.Mock(returncode=0)) as run,
+            mock.patch.object(broker.os, "kill") as kill,
+        ):
+            self.assertEqual(self.instance.stop()["status"], "stopped")
+            self.assertEqual(run.call_args.args[0], ["/usr/bin/steam", "-shutdown"])
+            kill.assert_not_called()
+        with (
+            mock.patch.object(self.instance, "_client_pids", return_value=[]),
+            mock.patch.object(broker.subprocess, "Popen") as popen,
+        ):
+            self.instance.launch(str(self.descriptor))
+            self.assertEqual(popen.call_args.args[0], ["/usr/bin/wrapped-steam"])
+
+    def test_failed_shutdown_retains_claim_for_retry(self):
+        with mock.patch.object(self.instance, "_client_pids", return_value=[123]):
+            self.instance.launch(str(self.descriptor))
+            with mock.patch.object(broker.subprocess, "run", return_value=mock.Mock(returncode=0)):
+                with self.assertRaisesRegex(broker.BrokerError, "did not exit"):
+                    self.instance.stop(timeout=0)
+            self.assertEqual(self.instance.status()["status"], "running")
+
+    def test_container_recreation_discards_old_client_claim(self):
+        with mock.patch.object(self.instance, "_client_pids", return_value=[123]):
+            self.instance.launch(str(self.descriptor))
+            self.instance._session["container_lifetime"] = "old-container"
+            self.assertEqual(self.instance.status(), {"status":"idle"})
+
+    def test_pending_start_cannot_be_canceled_as_success(self):
+        with (
+            mock.patch.object(self.instance, "_client_pids", return_value=[]),
+            mock.patch.object(broker.subprocess, "Popen") as popen,
+        ):
+            popen.return_value.poll.return_value = None
+            self.instance.launch(str(self.descriptor))
+            with self.assertRaisesRegex(broker.BrokerError, "still starting"):
+                self.instance.stop(timeout=0)
+            self.assertIsNotNone(self.instance._session)
+
+    def test_dead_launcher_releases_claim(self):
+        with (
+            mock.patch.object(self.instance, "_client_pids", return_value=[]),
+            mock.patch.object(broker.subprocess, "Popen") as popen,
+        ):
+            popen.return_value.poll.return_value = 1
+            self.instance.launch(str(self.descriptor))
+            self.assertEqual(self.instance.status(), {"status": "idle"})
+
+    def test_client_pid_scan_ignores_zombies_and_other_executables(self):
+        proc = self.root / "proc"
+        for pid, name, state in [(10, "steam", "S"), (11, "steam", "Z"), (12, "steamwebhelper", "S")]:
+            entry = proc / str(pid)
+            entry.mkdir(parents=True)
+            (entry / "comm").write_text(name)
+            (entry / "stat").write_text(f"{pid} ({name}) {state} 1 1")
+        self.assertEqual(self.instance._client_pids(proc), [10])
+
+    def test_http_lifecycle_authentication_and_shutdown_failure(self):
+        import urllib.request
+        import urllib.error
+        server = broker.BrokerServer(("127.0.0.1", 0), self.instance)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        def request(method, path, body=None, secret="secret"):
+            data = json.dumps(body).encode() if body is not None else None
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{server.server_port}{path}", data=data, method=method,
+                headers={"X-Broker-Secret":secret, "Content-Type":"application/json"},
+            )
+            try:
+                with urllib.request.urlopen(req) as response:
+                    return response.status, json.load(response)
+            except urllib.error.HTTPError as error:
+                return error.code, json.load(error)
+        try:
+            with mock.patch.object(self.instance, "_client_pids", return_value=[123]):
+                self.assertEqual(request("POST", "/launch", {"rom_path":str(self.descriptor)}, "wrong")[0],403)
+                self.assertEqual(request("POST", "/launch", {"rom_path":str(self.descriptor)})[0],200)
+                self.assertEqual(request("GET", "/status")[1]["status"],"running")
+                self.assertEqual(request("POST", "/launch", {"rom_path":str(self.descriptor)})[0],409)
+                with mock.patch.object(broker.subprocess, "run", side_effect=OSError("test failure")):
+                    self.assertEqual(request("DELETE", "/launch")[0],502)
+                self.assertIsNotNone(self.instance._session)
+            with (
+                mock.patch.object(self.instance, "_client_pids", side_effect=[[123],[123],[],[]]),
+                mock.patch.object(broker.subprocess, "run", return_value=mock.Mock(returncode=0)),
+            ):
+                code, stopped=request("POST", "/save-and-exit", {})
+                self.assertEqual(code,200)
+                self.assertFalse(stopped["saved"])
+                self.assertTrue(stopped["graceful"])
+            with mock.patch.object(self.instance, "_client_pids", return_value=[456]):
+                self.assertEqual(request("POST", "/launch", {"rom_path":str(self.descriptor)})[0],200)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_invalid_descriptor_json_type_is_a_client_error(self):
+        self.descriptor.write_text('[]')
+        with self.assertRaises(broker.BrokerError) as caught:
+            self.instance.descriptor(str(self.descriptor))
+        self.assertEqual(caught.exception.status, 422)
+
+
 class DeploymentWiringTests(unittest.TestCase):
-    def test_black_flag_steam_input_preflight_repairs_only_disabled_target(self) -> None:
-        preflight = (
-            ROOT
-            / "config"
-            / "steam"
-            / "custom-cont-init.d"
-            / "15-steam-input-preflight"
-        )
-        with tempfile.TemporaryDirectory() as temporary:
-            localconfig = Path(temporary) / "localconfig.vdf"
-            localconfig.write_text(
-                '''"UserLocalConfigStore"
-{
-    "WebStorage"
-    {
-        "apps"
-        {
-            "242050"
-            {
-                "LaunchOptions"        "SteamNoOverlayUI=1 %command%"
-                "Playtime"        "213"
-            }
-        }
-    }
-    "apps"
-    {
-        "242050"
-        {
-            "UseSteamControllerConfig"        "0"
-            "CDDialog"        "1"
-        }
-        "413080"
-        {
-            "UseSteamControllerConfig"        "0"
-        }
-    }
-}
-'''
-            )
-
-            completed = subprocess.run(
-                [sys.executable, str(preflight), str(localconfig)],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-
-            updated = localconfig.read_text()
-            self.assertIn("restored Steam Input for Black Flag", completed.stdout)
-            self.assertIn(
-                '"242050"\n        {\n            "UseSteamControllerConfig"        "2"',
-                updated,
-            )
-            self.assertIn(
-                '"413080"\n        {\n            "UseSteamControllerConfig"        "0"',
-                updated,
-            )
-            self.assertIn(
-                '"LaunchOptions"        "LD_PRELOAD= SteamNoOverlayUI=1 %command%"',
-                updated,
-            )
-
-            second = subprocess.run(
-                [sys.executable, str(preflight), str(localconfig)],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(second.stdout, "")
-
-            # LinuxServer custom init scripts are invoked through bash rather
-            # than executed by their shebang. Exercise that exact path too.
-            localconfig.write_text(updated.replace(
-                '"UseSteamControllerConfig"        "2"',
-                '"UseSteamControllerConfig"        "0"',
-                1,
-            ))
-            through_bash = subprocess.run(
-                ["/bin/bash", str(preflight), str(localconfig)],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            self.assertIn("restored Steam Input for Black Flag", through_bash.stdout)
-
-    def test_black_flag_steam_input_preflight_is_safe_before_login(self) -> None:
-        preflight = (
-            ROOT
-            / "config"
-            / "steam"
-            / "custom-cont-init.d"
-            / "15-steam-input-preflight"
-        )
-        with tempfile.TemporaryDirectory() as temporary:
-            missing = Path(temporary) / "localconfig.vdf"
-            subprocess.run(
-                [sys.executable, str(preflight), str(missing)],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            self.assertFalse(missing.exists())
-
     def test_compose_exposes_matching_32_bit_nvidia_vulkan_driver(self) -> None:
         compose = (ROOT / "docker-compose.yml").read_text()
         for library in (
@@ -753,41 +645,9 @@ class DeploymentWiringTests(unittest.TestCase):
     def test_romm_routes_linux_to_the_private_broker(self) -> None:
         config = (ROOT / "config" / "config.yml").read_text()
         self.assertIn("Steam: linux", config)
-        self.assertIn("host: /steam/?romm=1", config)
+        self.assertIn("host: https://box.tail71340c.ts.net:8443", config)
         self.assertIn("broker_host: http://steam:8000", config)
         self.assertIn("emulator: steam", config)
-
-    def test_selkies_has_an_explicit_steam_asset_base(self) -> None:
-        init = (
-            ROOT
-            / "config"
-            / "steam"
-            / "custom-cont-init.d"
-            / "30-selkies-base-path"
-        ).read_text()
-        self.assertIn('<base href="/steam/">', init)
-
-    def test_steam_starts_in_controller_oriented_big_picture(self) -> None:
-        init = (
-            ROOT
-            / "config"
-            / "steam"
-            / "custom-cont-init.d"
-            / "20-harden-steam-ui"
-        ).read_text()
-        self.assertIn("/usr/bin/wrapped-steam -gamepadui", init)
-        self.assertIn('title="Ubisoft Connect"', init)
-        self.assertIn('name="UnSnap"', init)
-        self.assertIn('name="ResizeTo" width="1918" height="1078"', init)
-        self.assertIn("romm-ubisoft-connect-redraw", init)
-        preflight = (
-            ROOT
-            / "config"
-            / "steam"
-            / "custom-cont-init.d"
-            / "15-steam-input-preflight"
-        )
-        self.assertTrue(preflight.stat().st_mode & 0o111)
 
     def test_selkies_uinput_node_is_private_to_the_desktop_user(self) -> None:
         init = (
