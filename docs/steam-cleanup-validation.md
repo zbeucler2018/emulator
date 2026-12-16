@@ -100,9 +100,9 @@ invalid descriptors, and safe session catalogue creation/pruning.
 
 ## Skate 3: upstream fix enabled
 
-The old workaround was in `config/webstation/sitecustomize.py`, enabled by
-`ROMM_RPC3_SKATE3_SAVE_FILTER` in Compose. It removed `BLUS30464_INSTALL` from
-an old broker helper's export set. It was a **WebStation save-export workaround**,
+The old workaround was in `config/webstation/sitecustomize.py` and removed
+`BLUS30464_INSTALL` from an old broker helper's export set. It was a
+**WebStation save-export workaround**,
 not an RPCS3 patch fixing the game's save-writing implementation. It is removed
 in this update.
 
