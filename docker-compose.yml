@@ -93,10 +93,10 @@ services:
   # romm-broker, and the supported emulators; it is not a replacement for
   # RomM's existing EmulatorJS player.
   romm-webstation:
-    # Thin local derivative of the pinned WebStation v0.15.1-ls40 image. It
+    # Thin local derivative of the pinned WebStation v0.18.0-ls58 image. It
     # adds Wine only; all emulator, Selkies and broker components remain the
     # upstream image versions recorded in the Dockerfile.
-    image: emulator-webstation-infinity-blade:0.1.0
+    image: emulator-webstation-infinity-blade:0.2.0
     build:
       context: .
       dockerfile: docker/webstation-infinity-blade.Dockerfile
@@ -144,8 +144,6 @@ services:
       SELKIES_WEBRTC_PUBLIC_IP: ${TAILSCALE_IPV4:?set TAILSCALE_IPV4 in .env}
       SELKIES_WEBRTC_ICE_LITE: "true"
       SELKIES_CONGESTION_CONTROL: "true"
-      # Keep Skate 3's RPCS3 game-install cache out of its tiny save archive.
-      ROMM_RPC3_SKATE3_SAVE_FILTER: "true"
       INFINITY_BLADE_ENABLED: "true"
       INFINITY_BLADE_WINEPREFIX: /config/infinity-blade/prefix
       INFINITY_BLADE_WINE_USER: abc

@@ -23,6 +23,13 @@ with upstream WebStation v0.15.3-ls42 and webstation-broker 0.15.3. This differs
 from older documentation and was verified from the container, not inferred
 from a tag or GitHub main.
 
+This branch updates the WebStation base to the RomM tag `v0.18.0-ls58`, pinned
+at `sha256:b2294665c44188c4e65d84a6033b5ba6adfa092dea565a0df7d391549d48e62d`.
+The updated derivative image built successfully, including its 20 upstream
+frontend tests and the existing controller-slot customization. The full
+interactive runtime validation below predates this image update and used the
+then-running 0.15.3 image; no live service was restarted for this branch.
+
 ## Isolated setup
 
 Compose project: `steam-basics-test`. All writable bind mounts were checked to
@@ -91,12 +98,13 @@ by s6. Tests also cover zombie exclusion, container lifetime reconciliation,
 failed shutdown retaining its claim, concurrent launch rejection, authentication,
 invalid descriptors, and safe session catalogue creation/pruning.
 
-## Skate 3: retained pending a successful native-save test
+## Skate 3: upstream fix enabled
 
-The workaround is in `config/webstation/sitecustomize.py`, enabled by
-`ROMM_RPC3_SKATE3_SAVE_FILTER` in Compose. It removes `BLUS30464_INSTALL` from
-an old broker helper's export set. It is a **WebStation save-export workaround**,
-not an RPCS3 patch fixing the game's save-writing implementation.
+The old workaround was in `config/webstation/sitecustomize.py`, enabled by
+`ROMM_RPC3_SKATE3_SAVE_FILTER` in Compose. It removed `BLUS30464_INSTALL` from
+an old broker helper's export set. It was a **WebStation save-export workaround**,
+not an RPCS3 patch fixing the game's save-writing implementation. It is removed
+in this update.
 
 Exact upstream fix:
 
@@ -106,11 +114,13 @@ Exact upstream fix:
   [072a196](https://github.com/romm-streaming/romm-broker/commit/072a1969f131554d1622ceceada7dad2465a8215).
 - First released in [webstation-broker 0.15.2, October 25, 2026](https://github.com/romm-streaming/romm-broker/blob/v0.15.2/CHANGELOG.md).
 
-The installed 0.15.3 broker has no `_gamedata_dirs` helper and its save subtrees
-are `home/00000001/savedata` and `savestates`. The existing guard therefore
-already makes this workaround inactive on the installed build.
+The new pinned `lscr.io/linuxserver/webstation:romm` image is
+`v0.18.0-ls58`, with webstation-broker 0.18.0. Its save subtrees remain
+`home/00000001/savedata` and `savestates`; the installed-game `game/` tree is
+not exported as a save. The deployment-local filter and its Compose flag are
+therefore no longer present.
 
-The test explicitly disabled the filter and used the installed
+The test used the installed
 **RPCS3 0.0.43-20410-c365ea76**, firmware 4.92, and Skate 3 BLUS30464. No binary
 was upgraded. A fresh profile reached the title/intro stream. For the native
 save check, a copy of the October 23 RomM save archive was uploaded into the
@@ -122,9 +132,10 @@ At approximately 1:27 into that run, RPCS3's RSX thread failed with:
 > Dead FIFO commands queue state has been detected!
 
 The frame remained black. This prevented an in-game save and subsequent
-restart/reload verification. No new native-save success is claimed. The filter
-and its Compose flag are retained unchanged. No new game-specific configuration
-workaround was added. The copied original archive remained unchanged; live
+restart/reload verification. No native-save success is claimed from that run
+because the renderer failure occurred first. The upstream WebStation save fix
+is now relied upon, and no new game-specific configuration workaround was
+added. The copied original archive remained unchanged; live
 profiles, save archives, and the RPCS3 executable were untouched.
 
 ## Limits and deliberate regressions
