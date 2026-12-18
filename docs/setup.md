@@ -93,10 +93,15 @@ the optional WebRTC mux bound only to Box's Tailscale address if that transport
 is enabled again; it is never exposed on the LAN or public internet.
 
 Skate 3 keeps a large RPCS3 installation cache at
-`dev_hdd0/game/BLUS30464_INSTALL`. WebStation's generic RPCS3 save exporter
-would otherwise mistake it for game-save data. The included scoped override
-excludes that cache while retaining Skate 3's actual CellSaveData directory
-(`BLUS30464-ALIAS_SKATER`) for normal save synchronization.
+`dev_hdd0/game/BLUS30464_INSTALL`. The pinned WebStation `romm` image is now
+broker 0.18.0; the upstream fix from broker 0.15.2 corrected the generic
+exporter's treatment of installed game data as saves
+([PR #155](https://github.com/romm-streaming/romm-broker/pull/155)). The pinned
+broker exports native `home/00000001/savedata` and savestates, not `game/`.
+The deployment-local Skate filter has been removed. The isolated cleanup test
+hit an RPCS3 renderer failure after loading a copied save; see [the validation
+record](steam-cleanup-validation.md). No live RPCS3 upgrade or save change was
+made.
 
 Do not publish Webstation's container port 3001. RomM 5.3's admin desktop
 session uses the same broker claim and tokenized `/streaming/` room as a game

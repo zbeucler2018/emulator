@@ -1,15 +1,15 @@
-ARG WEBSTATION_IMAGE=lscr.io/linuxserver/webstation@sha256:eec9b7bb0571da05534daa08edde5ccf0e212a635794f29ea5f39f1c70a7ffb5
+ARG WEBSTATION_IMAGE=lscr.io/linuxserver/webstation@sha256:b2294665c44188c4e65d84a6033b5ba6adfa092dea565a0df7d391549d48e62d
 FROM ${WEBSTATION_IMAGE}
 
 # Selkies 2.1 natively maps a token's ordered slot list to that page's local
 # Gamepad API devices. WebStation Broker PR #134 exposes that support in its
-# room and token model; pin the exact upstream commit rebased onto v0.15.3.
+# room and token model; pin the exact upstream commit rebased onto v0.18.0.
 # The one local policy below gives the host slots 1 and 2 by default, so couch
 # co-op works through ordinary Play without first opening the multiplayer UI.
 ARG ROMM_BROKER_MULTISLOT_COMMIT=cc7a86415d8bc7b2008d9dc2bb449c08df4f3ad4
 ARG ROMM_BROKER_MULTISLOT_SHA256=2dc366a433db9efd6704bcab9aec8cd323e359307164a350cb0cdacf79d32792
 RUN set -eux; \
-    test "$(/lsiopy/bin/python3 -c 'import importlib.metadata as m; print(m.version("webstation-broker"))')" = "0.15.3"; \
+    test "$(/lsiopy/bin/python3 -c 'import importlib.metadata as m; print(m.version("webstation-broker"))')" = "0.18.0"; \
     source_dir=/tmp/romm-broker-multislot; \
     archive=/tmp/romm-broker-multislot.tar.gz; \
     curl -fsSL -o "$archive" \
@@ -69,5 +69,11 @@ RUN dpkg --add-architecture i386 \
 # their normal game windows into compositor fullscreen as soon as they map.
 # This fills Selkies' locked 1280x720 canvas without teaching the individual
 # ports about browser dimensions or resizing their renderers after startup.
-RUN sed -i '/<\/windowRules>/i\    <windowRule identifier="ib?.exe" type="normal" serverDecoration="no">\n      <action name="ToggleFullscreen" />\n    </windowRule>' \
-        /defaults/labwc.xml
+# Older RomM WebStation images exposed a labwc template here. Newer images
+# generate their compositor configuration from the Selkies defaults and no
+# longer ship that file; keep the derivative build compatible with both
+# layouts without adding another runtime vendor patch.
+RUN if [ -f /defaults/labwc.xml ]; then \
+      sed -i '/<\/windowRules>/i\    <windowRule identifier="ib?.exe" type="normal" serverDecoration="no">\n      <action name="ToggleFullscreen" />\n    </windowRule>' \
+        /defaults/labwc.xml; \
+    fi

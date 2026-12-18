@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Discover a host Steam library without giving the container write access.
 
-Two deliberately separate operations use the same manifest parser:
+The catalogue and staging operations share a manifest parser:
+
+``session``
+    Writes the basic Steam UI entry without reading a game library.
 
 ``catalog``
     Writes small, owned ``.steam`` descriptors for RomM to index.  The
@@ -187,11 +190,25 @@ def write_catalog(apps: list[SteamApp], destination: Path, *, prune: bool) -> li
                 value = json.loads(candidate.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 continue
-            if value.get("managed_by") != MANAGED_BY:
+            if not isinstance(value, dict) or value.get("managed_by") != MANAGED_BY:
+                continue
+            if value.get("type") == "romm-steam-client":
                 continue
             if candidate.resolve() not in expected:
                 candidate.unlink()
     return written
+
+
+def write_client_descriptor(destination: Path) -> Path:
+    target = destination / "Steam Session.steam"
+    value = {"type": "romm-steam-client", "version": 1,
+             "name": "Steam Session", "managed_by": MANAGED_BY}
+    if target.exists() or target.is_symlink():
+        if target.is_symlink() or target.read_text() != json.dumps(value, indent=2, sort_keys=True) + "\n":
+            raise SteamLibraryError(f"refusing to overwrite an existing descriptor: {target}")
+        return target
+    _write_json_atomic(target, value)
+    return target
 
 
 def _replace_symlink(link: Path, target: Path) -> None:
@@ -308,6 +325,8 @@ def build_parser() -> argparse.ArgumentParser:
     catalog = sub.add_parser("catalog", help="write RomM AppID descriptors")
     catalog.add_argument("--destination", type=Path, required=True)
     catalog.add_argument("--prune", action="store_true")
+    session = sub.add_parser("session", help="write the basic Steam UI descriptor; no library required")
+    session.add_argument("--destination", type=Path, required=True)
     stage = sub.add_parser("stage", help="stage an isolated container library")
     stage.add_argument(
         "--target",
@@ -321,6 +340,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if args.command == "session":
+            print(write_client_descriptor(args.destination.resolve()))
+            return 0
         apps = discover(args.source.resolve())
         if args.command == "catalog":
             paths = write_catalog(apps, args.destination.resolve(), prune=args.prune)

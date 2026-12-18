@@ -3,8 +3,8 @@
 
 The adapter intentionally owns no stream implementation.  LinuxServer Steam's
 Selkies service remains the browser endpoint; this process only validates a
-RomM-owned AppID descriptor and asks the already-running Steam client to launch
-it.  The API is private to the Compose network and every mutating request is
+RomM-owned descriptor and starts either a dedicated Steam UI session or an
+AppID in an existing shared client.  The API is private to the Compose network and every mutating request is
 authenticated with RomM's existing broker secret.
 """
 
@@ -33,14 +33,6 @@ CONNECTION_LOG_BYTES = 256 * 1024
 CONNECTION_STATE = re.compile(
     r"\] \[(?P<state>[^,\]]+)[^\]]*\] \[U:1:(?P<account_id>\d+)\]"
 )
-UBISOFT_WINDOW_TITLE = "^Ubisoft Connect$"
-UBISOFT_WINDOW_WAIT_SECONDS = 120.0
-UBISOFT_WINDOW_POLL_SECONDS = 0.25
-UBISOFT_WINDOW_INITIAL_SETTLE_SECONDS = 2.0
-UBISOFT_WINDOW_RESIZE_SETTLE_SECONDS = 0.15
-UBISOFT_WINDOW_REMAP_SETTLE_SECONDS = 0.5
-UBISOFT_FOCUS_GUARD_SECONDS = 180.0
-UBISOFT_FOCUS_POLL_SECONDS = 1.0
 
 
 class BrokerError(RuntimeError):
@@ -57,10 +49,15 @@ class SteamBroker:
         secret: str,
         catalog_root: Path,
         steam_bin: str = "/usr/bin/steam",
+        dedicated_client: bool = False,
+        client_bin: str = "/usr/bin/wrapped-steam",
         state_path: Path = Path("/config/.cache/romm-steam-broker/session.json"),
     ) -> None:
         if not secret:
             raise ValueError("STEAM_BROKER_SECRET is required")
+        self.dedicated_client = dedicated_client
+        self.client_bin = client_bin
+        self._client_process: subprocess.Popen | None = None
         self.secret = secret
         self.catalog_root = catalog_root.resolve()
         self.steam_bin = steam_bin
@@ -105,7 +102,11 @@ class SteamBroker:
             value = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise BrokerError(HTTPStatus.UNPROCESSABLE_ENTITY, "Steam descriptor is invalid JSON") from exc
-        appid = value.get("appid") if isinstance(value, dict) else None
+        if not isinstance(value, dict):
+            raise BrokerError(HTTPStatus.UNPROCESSABLE_ENTITY, "Steam descriptor must be an object")
+        if value.get("type") == "romm-steam-client" and value.get("version") == 1:
+            return value
+        appid = value.get("appid")
         if (
             value.get("type") != "romm-steam-app"
             or value.get("version") != 1
@@ -236,249 +237,111 @@ class SteamBroker:
         self._write_state()
 
     @staticmethod
-    def _nudge_ubisoft_window(
-        *,
-        timeout: float = UBISOFT_WINDOW_WAIT_SECONDS,
-        initial_settle: float = UBISOFT_WINDOW_INITIAL_SETTLE_SECONDS,
-        resize_settle: float = UBISOFT_WINDOW_RESIZE_SETTLE_SECONDS,
-        remap_settle: float = UBISOFT_WINDOW_REMAP_SETTLE_SECONDS,
-        focus_guard: float = UBISOFT_FOCUS_GUARD_SECONDS,
-        xdotool_bin: str = "/usr/bin/xdotool",
-    ) -> None:
-        """Make Ubisoft Connect's Xwayland surface visible to Selkies.
-
-        Ubisoft assigns the window title after mapping, so a compositor rule
-        can miss it. Selkies also changes display DPI while a RomM browser
-        session connects. Wine's CEF backing buffer can then contain the login
-        form while the nested Labwc compositor continues presenting a white
-        surface to Selkies. This bounded helper waits for the exact visible
-        launcher title, settles past the browser DPI handshake, applies the
-        Wine geometry workaround, then unmaps and remaps only that window so
-        Labwc imports its current buffer. It exits immediately afterward.
-        """
-        deadline = time.monotonic() + timeout
-        environment = {**os.environ, "DISPLAY": ":0"}
-        while time.monotonic() < deadline:
-            try:
-                found = subprocess.run(
-                    [
-                        xdotool_bin,
-                        "search",
-                        "--onlyvisible",
-                        "--name",
-                        UBISOFT_WINDOW_TITLE,
-                    ],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                    timeout=2,
-                    check=False,
-                    env=environment,
-                )
-            except (OSError, subprocess.TimeoutExpired):
-                time.sleep(UBISOFT_WINDOW_POLL_SECONDS)
-                continue
-            window_id = next(
-                (line.strip() for line in found.stdout.splitlines() if line.strip()),
-                None,
-            )
-            if window_id is None:
-                time.sleep(UBISOFT_WINDOW_POLL_SECONDS)
+    def _client_pids(proc_root: Path = Path("/proc")) -> list[int]:
+        """Inspect only this UID's client in the container's private PID namespace."""
+        found = []
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
                 continue
             try:
-                if initial_settle:
-                    time.sleep(initial_settle)
-                geometry = subprocess.run(
-                    [xdotool_bin, "getwindowgeometry", "--shell", window_id],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                    timeout=2,
-                    check=False,
-                    env=environment,
-                )
-                dimensions = dict(
-                    line.split("=", 1)
-                    for line in geometry.stdout.splitlines()
-                    if "=" in line
-                )
-                display = subprocess.run(
-                    [xdotool_bin, "getdisplaygeometry"],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                    timeout=2,
-                    check=False,
-                    env=environment,
-                )
-                display_width, display_height = (
-                    int(value) for value in display.stdout.split()
-                )
-                current_width = int(dimensions["WIDTH"])
-                current_height = int(dimensions["HEIGHT"])
-                width = (
-                    current_width - 2
-                    if current_width >= display_width
-                    else current_width
-                )
-                height = (
-                    current_height - 2
-                    if current_height >= display_height
-                    else current_height
-                )
-                subprocess.run(
-                    [xdotool_bin, "windowsize", window_id, str(width), str(height)],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=2,
-                    check=False,
-                    env=environment,
-                )
-                if resize_settle:
-                    time.sleep(resize_settle)
-                subprocess.run(
-                    [xdotool_bin, "windowsize", window_id, str(width + 2), str(height + 2)],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=2,
-                    check=False,
-                    env=environment,
-                )
-                subprocess.run(
-                    [xdotool_bin, "windowunmap", window_id],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=2,
-                    check=False,
-                    env=environment,
-                )
-                if remap_settle:
-                    time.sleep(remap_settle)
-                subprocess.run(
-                    [xdotool_bin, "windowmap", "--sync", window_id],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=2,
-                    check=False,
-                    env=environment,
-                )
-                subprocess.run(
-                    [xdotool_bin, "windowfocus", "--sync", window_id],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=2,
-                    check=False,
-                    env=environment,
-                )
-            except (KeyError, ValueError, OSError, subprocess.TimeoutExpired):
-                # Selkies briefly reconfigures X while applying the browser's
-                # DPI. That is the condition this workaround is meant to
-                # survive, so retry rather than abandoning the launch.
-                time.sleep(UBISOFT_WINDOW_POLL_SECONDS)
+                state = (entry / "stat").read_text().rpartition(")")[2].split()[0]
+                if (
+                    state != "Z"
+                    and entry.stat().st_uid == os.getuid()
+                    and (entry / "comm").read_text().strip() == "steam"
+                ):
+                    found.append(int(entry.name))
+            except (OSError, IndexError):
                 continue
-            print("steam-broker: Ubisoft Connect compositor remap completed", flush=True)
-            if focus_guard:
-                SteamBroker._guard_ubisoft_keyboard_focus(
-                    timeout=focus_guard,
-                    xdotool_bin=xdotool_bin,
-                )
-            return
+        return sorted(found)
 
     @staticmethod
-    def _guard_ubisoft_keyboard_focus(
-        *,
-        timeout: float = UBISOFT_FOCUS_GUARD_SECONDS,
-        poll: float = UBISOFT_FOCUS_POLL_SECONDS,
-        xdotool_bin: str = "/usr/bin/xdotool",
-    ) -> None:
-        """Repair focus when Ubisoft replaces its initial launcher window.
+    def _container_lifetime() -> str:
+        # Namespace inode numbers can be reused after a Docker restart.
+        started = Path("/proc/1/stat").read_text().rpartition(")")[2].split()[19]
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        return f"{boot}:{os.readlink('/proc/self/ns/pid')}:{started}"
 
-        Ubisoft maps a second fullscreen CEF window after the compositor nudge
-        has already completed. Labwc can mark that window active while X input
-        focus remains on Steam Big Picture, leaving browser keyboard events
-        dead. Keep the existing launch helper alive for a bounded interval and
-        focus only an already-active Ubisoft window; never activate a window or
-        take focus away from the game.
-        """
-        deadline = time.monotonic() + timeout
-        environment = {**os.environ, "DISPLAY": ":0"}
-        while time.monotonic() < deadline:
+    def _require_dedicated_client(self) -> None:
+        # Opt-in is a deployment ownership contract, never inferred from a
+        # matching process name. Do not enable this with host PID/home mounts.
+        if (
+            not self.dedicated_client
+            or not Path("/.dockerenv").exists()
+            or Path("/proc/1/comm").read_text().strip() != "s6-svscan"
+        ):
+            raise BrokerError(HTTPStatus.CONFLICT, "client sessions require a dedicated Steam container")
+
+    def _launch_client(self, raw_path: str) -> dict[str, Any]:
+        self._require_dedicated_client()
+        if not self._client_pids():
             try:
-                active = subprocess.run(
-                    [xdotool_bin, "getactivewindow"],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                    timeout=2,
-                    check=False,
-                    env=environment,
+                self._client_process = subprocess.Popen(
+                    [self.client_bin], stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    start_new_session=True,
                 )
-                window_id = active.stdout.strip()
-                if not window_id:
-                    time.sleep(poll)
-                    continue
-                title = subprocess.run(
-                    [xdotool_bin, "getwindowname", window_id],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                    timeout=2,
-                    check=False,
-                    env=environment,
-                )
-                if title.stdout.strip() == "Ubisoft Connect":
-                    focused = subprocess.run(
-                        [xdotool_bin, "getwindowfocus"],
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.DEVNULL,
-                        text=True,
-                        timeout=2,
-                        check=False,
-                        env=environment,
-                    )
-                    if focused.stdout.strip() != window_id:
-                        subprocess.run(
-                            [xdotool_bin, "windowfocus", "--sync", window_id],
-                            stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            timeout=2,
-                            check=False,
-                            env=environment,
-                        )
-                        print(
-                            "steam-broker: restored Ubisoft Connect keyboard focus",
-                            flush=True,
-                        )
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-            time.sleep(poll)
+            except OSError as exc:
+                raise BrokerError(HTTPStatus.BAD_GATEWAY, f"could not start Steam: {exc}") from exc
+            # Reap the upstream terminal/wrapper when Steam exits.
+            threading.Thread(target=self._client_process.wait, daemon=True).start()
+        self._session = {
+            "type": "client", "descriptor": raw_path,
+            "accepted_at": time.time(), "seen_running": bool(self._client_pids()),
+            "container_lifetime": self._container_lifetime(),
+        }
+        self._write_state()
+        return {"status": "launching", "type": "client"}
 
-    @classmethod
-    def _start_ubisoft_window_nudge(cls) -> None:
-        if not Path("/usr/bin/xdotool").is_file():
-            return
-        threading.Thread(
-            target=cls._nudge_ubisoft_window,
-            name="ubisoft-window-nudge",
-            daemon=True,
-        ).start()
+    def _stop_client(self, *, timeout: float) -> dict[str, Any]:
+        self._require_dedicated_client()
+        if self._session.get("container_lifetime") != self._container_lifetime():
+            raise BrokerError(HTTPStatus.CONFLICT, "client session belongs to another container lifetime")
+        if not self._client_pids():
+            # Do not clear a pending startup and allow a second client to race it.
+            raise BrokerError(HTTPStatus.CONFLICT, "Steam is still starting; retry stop when ready")
+        try:
+            completed = subprocess.run(
+                [self.steam_bin, "-shutdown"], stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                timeout=max(1, timeout), check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise BrokerError(HTTPStatus.BAD_GATEWAY, f"Steam shutdown failed: {exc}") from exc
+        deadline = time.monotonic() + timeout
+        while self._client_pids() and time.monotonic() < deadline:
+            time.sleep(0.2)
+        if completed.returncode or self._client_pids():
+            raise BrokerError(HTTPStatus.BAD_GATEWAY, "Steam did not exit; session retained for retry")
+        self._clear_session()
+        return {"status": "stopped", "type": "client", "graceful": True}
 
     def _reconcile_session(self, *, now: float | None = None) -> tuple[str, list[int]]:
         """Refresh persisted state without a poller or background daemon."""
         if self._session is None:
             return "idle", []
+        if self._session.get("type") == "client":
+            if self._session.get("container_lifetime") != self._container_lifetime():
+                self._clear_session()
+                return "idle", []
+            pids = self._client_pids()
+            if pids:
+                self._session["seen_running"] = True
+                self._write_state()
+                return "running", pids
+            if self._client_process is not None and self._client_process.poll() is not None:
+                self._clear_session()
+                return "idle", []
+            try:
+                accepted_at = float(self._session["accepted_at"])
+            except (KeyError, TypeError, ValueError):
+                self._clear_session()
+                return "idle", []
+            current_time = time.time() if now is None else now
+            if self._session.get("seen_running") or current_time - accepted_at >= LAUNCH_GRACE_SECONDS:
+                self._clear_session()
+                return "idle", []
+            return "launching", []
         try:
             appid = int(self._session["appid"])
             accepted_at = float(self._session["accepted_at"])
@@ -505,10 +368,12 @@ class SteamBroker:
             self._reconcile_session()
             if self._session is not None:
                 raise BrokerError(HTTPStatus.CONFLICT, "a Steam session is already active")
+            if value.get("type") == "romm-steam-client":
+                return self._launch_client(raw_path)
             if self._steam_user_id() is None:
                 raise BrokerError(
                     HTTPStatus.PRECONDITION_FAILED,
-                    "Steam is not signed in; open /steam/ and sign in before launching a game",
+                    "Steam is not signed in; open the configured Steam stream and sign in before launching a game",
                 )
             appid = value["appid"]
             try:
@@ -538,7 +403,6 @@ class SteamBroker:
                 "seen_running": False,
             }
             self._write_state()
-            self._start_ubisoft_window_nudge()
             return {"status": "launching", "appid": appid}
 
     def status(self) -> dict[str, Any]:
@@ -546,6 +410,8 @@ class SteamBroker:
             state, pids = self._reconcile_session()
             if self._session is None:
                 return {"status": "idle"}
+            if self._session.get("type") == "client":
+                return {"status": state, "type": "client", "pids": pids}
             appid = int(self._session["appid"])
             return {
                 "status": state,
@@ -559,6 +425,8 @@ class SteamBroker:
             _, pids = self._reconcile_session()
             if self._session is None:
                 return {"status": "idle", "stopped": 0}
+            if self._session.get("type") == "client":
+                return self._stop_client(timeout=timeout)
             appid = int(self._session["appid"])
             # SIGTERM gives the per-game Steam reaper and game children a
             # chance to unwind while leaving the shared Steam client alive.
@@ -690,6 +558,7 @@ def main() -> int:
         secret=os.environ.get("STEAM_BROKER_SECRET", ""),
         catalog_root=Path(os.environ.get("STEAM_CATALOG_ROOT", "/romm/library/roms/Steam")),
         steam_bin=os.environ.get("STEAM_BIN", "/usr/bin/steam"),
+        dedicated_client=os.environ.get("STEAM_DEDICATED_CLIENT") == "true",
     )
     server = BrokerServer((args.bind, args.port), broker)
     print(f"steam-broker: listening on {args.bind}:{args.port}", flush=True)
